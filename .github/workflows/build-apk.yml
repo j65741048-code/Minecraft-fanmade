@@ -1,1 +1,110 @@
+name: Build APK
 
+# Put this file at: .github/workflows/build-apk.yml
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  APP_NAME: MyCraft              # custom game name (used for the APK file name)
+  ICON_SOURCE: assets/icon.png   # your custom icon (square PNG, 512x512 or bigger)
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Apply custom icon
+        run: |
+          if [ ! -f "$ICON_SOURCE" ]; then
+            echo "Icon not found at $ICON_SOURCE - keeping default icon."
+            exit 0
+          fi
+          command -v convert >/dev/null || sudo apt-get install -y imagemagick
+          RES=$(find . -path ./node_modules -prune -o -type d -path "*src/main/res" -print | head -n 1)
+          [ -z "$RES" ] && { echo "No res folder found, skipping icon."; exit 0; }
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d="${pair%%:*}"; s="${pair##*:}"
+            mkdir -p "$RES/mipmap-$d"
+            for name in ic_launcher ic_launcher_round; do
+              convert "$ICON_SOURCE" -resize ${s}x${s} "$RES/mipmap-$d/$name.png"
+            done
+          done
+          # remove adaptive-icon xml that would override the custom PNG icon
+          rm -rf "$RES"/mipmap-anydpi* 2>/dev/null || true
+          echo "Custom icon applied to $RES"
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        id: build
+        run: |
+          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
+
+      # ---------- SUCCESS ----------
+      - name: Prepare APK
+        if: success()
+        run: |
+          APK=$(find . -name "*.apk" -path "*outputs/apk/debug*" | head -n 1)
+          mkdir -p dist
+          cp "$APK" "dist/${APP_NAME}.apk"
+          echo "APK ready: dist/${APP_NAME}.apk"
+
+      - name: Upload APK (not zipped)
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.APP_NAME }}.apk
+          archive: false
+          if-no-files-found: error
+
+      # ---------- FAILURE ----------
+      - name: Create error log
+        if: failure()
+        run: |
+          mkdir -p dist
+          {
+            echo "BUILD FAILED - $(date -u)"
+            echo "Commit: $GITHUB_SHA"
+            echo "=========== ERROR LINES ==========="
+            grep -nE "error:|FAILED|Exception|What went wrong|Caused by|Execution failed" build.log || true
+            echo
+            echo "=========== LAST 300 LINES ==========="
+            tail -n 300 build.log
+          } > dist/error-log.txt
+
+      - name: Show error log in job summary (readable without downloading)
+        if: failure()
+        run: |
+          {
+            echo "## Build failed"
+            echo '```'
+            tail -n 150 dist/error-log.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload error log (not zipped)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/error-log.txt
+          archive: false
+          if-no-files-found: warn
