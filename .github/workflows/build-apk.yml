@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
 
 env:
-  APP_NAME: MyCraft              # custom game name (used for the APK file name)
-  ICON_SOURCE: assets/icon.png   # your custom icon (square PNG, 512x512 or bigger)
+  APP_NAME: MyCraft
+  ICON_SOURCE: assets/icon.png
 
 jobs:
   build:
@@ -19,7 +19,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Start log
+        run: |
+          {
+            echo "===== BUILD LOG ($(date -u)) ====="
+            echo "Commit: $GITHUB_SHA"
+            echo "Runner: $(uname -a)"
+            echo
+            echo "===== REPO FILES ====="
+            find . -maxdepth 3 -not -path "./.git/*" -not -path "./.git" | sort
+            echo
+          } 2>&1 | tee full.log
+
       - name: Set up JDK 17
+        id: jdk
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -28,45 +41,74 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Find Gradle project
+        run: |
+          {
+            echo "===== FIND GRADLE PROJECT ====="
+            GW=$(find . -name gradlew -not -path "./.git/*" | head -n 1)
+            if [ -n "$GW" ]; then
+              DIR=$(dirname "$GW")
+              chmod +x "$GW"
+              echo "Found gradlew in $DIR"
+              echo "GRADLE_DIR=$DIR" >> "$GITHUB_ENV"
+              echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+            else
+              BG=$(find . \( -name build.gradle -o -name build.gradle.kts -o -name settings.gradle -o -name settings.gradle.kts \) -not -path "./.git/*" | head -n 1)
+              if [ -n "$BG" ]; then
+                DIR=$(dirname "$BG")
+                echo "No gradlew found, using system gradle in $DIR"
+                echo "GRADLE_DIR=$DIR" >> "$GITHUB_ENV"
+                echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+              else
+                echo "ERROR: No Android Gradle project found in this repo."
+                echo "Expected a gradlew, build.gradle or settings.gradle file. See REPO FILES above."
+                exit 1
+              fi
+            fi
+          } 2>&1 | tee -a full.log
 
       - name: Apply custom icon
         run: |
-          if [ ! -f "$ICON_SOURCE" ]; then
-            echo "Icon not found at $ICON_SOURCE - keeping default icon."
-            exit 0
-          fi
-          command -v convert >/dev/null || sudo apt-get install -y imagemagick
-          RES=$(find . -path ./node_modules -prune -o -type d -path "*src/main/res" -print | head -n 1)
-          [ -z "$RES" ] && { echo "No res folder found, skipping icon."; exit 0; }
-          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-            d="${pair%%:*}"; s="${pair##*:}"
-            mkdir -p "$RES/mipmap-$d"
-            for name in ic_launcher ic_launcher_round; do
-              convert "$ICON_SOURCE" -resize ${s}x${s} "$RES/mipmap-$d/$name.png"
+          {
+            echo "===== CUSTOM ICON ====="
+            if [ ! -f "$ICON_SOURCE" ]; then
+              echo "Icon not found at $ICON_SOURCE - keeping default icon."
+              exit 0
+            fi
+            command -v convert >/dev/null || sudo apt-get install -y imagemagick
+            RES=$(find . -type d -path "*src/main/res" | head -n 1)
+            if [ -z "$RES" ]; then echo "No res folder found, skipping icon."; exit 0; fi
+            for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+              d="${pair%%:*}"; s="${pair##*:}"
+              mkdir -p "$RES/mipmap-$d"
+              for name in ic_launcher ic_launcher_round; do
+                convert "$ICON_SOURCE" -resize ${s}x${s} "$RES/mipmap-$d/$name.png"
+              done
             done
-          done
-          # remove adaptive-icon xml that would override the custom PNG icon
-          rm -rf "$RES"/mipmap-anydpi* 2>/dev/null || true
-          echo "Custom icon applied to $RES"
-
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+            rm -rf "$RES"/mipmap-anydpi* 2>/dev/null || true
+            echo "Custom icon applied to $RES"
+          } 2>&1 | tee -a full.log
 
       - name: Build debug APK
-        id: build
         run: |
-          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
+          {
+            echo "===== GRADLE BUILD ====="
+            cd "$GRADLE_DIR"
+            if [ "$GRADLE_CMD" = "gradle" ]; then
+              sudo snap install gradle --classic || sudo apt-get install -y gradle
+            fi
+            java -version
+            $GRADLE_CMD assembleDebug --stacktrace --no-daemon --console=plain
+          } 2>&1 | tee -a full.log
 
       # ---------- SUCCESS ----------
       - name: Prepare APK
         if: success()
         run: |
           APK=$(find . -name "*.apk" -path "*outputs/apk/debug*" | head -n 1)
+          if [ -z "$APK" ]; then echo "Build passed but no APK was found"; exit 1; fi
           mkdir -p dist
           cp "$APK" "dist/${APP_NAME}.apk"
-          echo "APK ready: dist/${APP_NAME}.apk"
 
       - name: Upload APK (not zipped)
         if: success()
@@ -81,23 +123,16 @@ jobs:
         if: failure()
         run: |
           mkdir -p dist
+          cp full.log dist/error-log.txt 2>/dev/null || echo "No log was captured." > dist/error-log.txt
           {
-            echo "BUILD FAILED - $(date -u)"
-            echo "Commit: $GITHUB_SHA"
-            echo "=========== ERROR LINES ==========="
-            grep -nE "error:|FAILED|Exception|What went wrong|Caused by|Execution failed" build.log || true
             echo
-            echo "=========== LAST 300 LINES ==========="
-            tail -n 300 build.log
-          } > dist/error-log.txt
-
-      - name: Show error log in job summary (readable without downloading)
-        if: failure()
-        run: |
+            echo "===== EXTRACTED ERRORS ====="
+            grep -nE "error:|ERROR|FAILED|Exception|What went wrong|Caused by|Execution failed|not found" full.log || echo "(no error keywords found, read the full log above)"
+          } >> dist/error-log.txt
           {
             echo "## Build failed"
             echo '```'
-            tail -n 150 dist/error-log.txt
+            tail -n 120 dist/error-log.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
